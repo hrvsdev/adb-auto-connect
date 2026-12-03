@@ -69,17 +69,7 @@ rm -f "$ZIP_PATH"
 ditto -c -k --keepParent "$STAGING_APP" "$ZIP_PATH"
 
 echo "Creating DMG at $DMG_PATH..."
-DMG_STAGE="$STAGE_DIR/dmg-root"
-mkdir -p "$DMG_STAGE"
-cp -R "$STAGING_APP" "$DMG_STAGE/"
-ln -s /Applications "$DMG_STAGE/Applications"
-rm -f "$DMG_PATH"
-hdiutil create \
-  -volname "$APP_NAME" \
-  -srcfolder "$DMG_STAGE" \
-  -ov \
-  -format UDZO \
-  "$DMG_PATH" >/dev/null
+"$SCRIPT_DIR/scripts/make-dmg.sh" "$STAGING_APP" "$DMG_PATH" "$APP_NAME"
 
 ZIP_SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
 DMG_SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
