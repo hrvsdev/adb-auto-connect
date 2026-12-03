@@ -15,16 +15,23 @@ Modern `adb` already supports mDNS auto-connect (`_adb-tls-connect._tcp`) and QR
 - **Certificate rejection detection** — watches `adb` stderr for `SSLV3_ALERT_CERTIFICATE_UNKNOWN` (e.g. after Android's 7-day ADB authorization timeout) and surfaces a clear re-pair hint.
 - **Launch at Login** — native `SMAppService` integration.
 
-## Requirements
+## Install
 
-- macOS 13.0+ (Apple Silicon; edit `-target` in `build.sh` for Intel)
-- Xcode Command Line Tools (`xcode-select --install`)
-- Android SDK Platform-Tools (`adb` at `~/Library/Android/sdk/platform-tools/adb`, `/opt/homebrew/bin/adb`, or `/usr/local/bin/adb`)
-- Android 11+ device with **Developer options → Wireless debugging** enabled
+### Homebrew (recommended)
 
-> **Tip:** On your Android device, enable **Developer options → Disable adb authorization timeout** so Android doesn't revoke Wireless Debugging trust every 7 days.
+```bash
+brew install --cask hrvsdev/tap/adb-auto-connect
+```
 
-## Build & Install
+Because the release binary is ad-hoc signed (no Apple Developer notarization), clear macOS Gatekeeper quarantine once before first launch:
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/ADB Auto Connect.app"
+```
+
+### Build from Source
+
+Requires macOS 13.0+ and Xcode Command Line Tools (`xcode-select --install`):
 
 ```bash
 ./build.sh
@@ -33,7 +40,16 @@ open ~/Applications/"ADB Auto Connect.app"
 
 `build.sh` compiles the Swift sources directly with `swiftc`, generates `AppIcon.icns`, bundles `~/Applications/ADB Auto Connect.app`, and ad-hoc signs it.
 
+## Prerequisites
+
+- macOS 13.0+ (Universal binary: Apple Silicon & Intel)
+- Android SDK Platform-Tools (`adb` at `~/Library/Android/sdk/platform-tools/adb`, `/opt/homebrew/bin/adb`, or `/usr/local/bin/adb`)
+  - If you don't have Android Studio: `brew install --cask android-platform-tools`
+- Android 11+ device with **Developer options → Wireless debugging** enabled
+
 On first launch, allow macOS **Local Network** permission if prompted (**System Settings → Privacy & Security → Local Network**) so `adb` can receive mDNS broadcasts.
+
+> **Tip:** On your Android device, enable **Developer options → Disable adb authorization timeout** so Android doesn't revoke Wireless Debugging trust every 7 days.
 
 ## Project Layout
 
