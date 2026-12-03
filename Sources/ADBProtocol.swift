@@ -200,6 +200,9 @@ private final class CancellableProcessBox: @unchecked Sendable {
 /// The DispatchSource's cancelHandler has sole ownership of closing the FileHandle so `finish`
 /// can never close an FD while `drainAvailable()` is still running.
 private final class NonBlockingPipeReader: @unchecked Sendable {
+    private static let maxBytesPerDrain = 64 * 1024
+    private static let maxTotalBytes = 2 * 1024 * 1024
+
     private let handle: FileHandle
     private let source: DispatchSourceRead
     private let lock = NSLock()
@@ -218,28 +221,40 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
         self.source = src
 
         src.setEventHandler { [weak self] in
-            self?.drainAvailable()
+            self?.drainAvailable(maxBytes: Self.maxBytesPerDrain)
         }
         // Strongly capture `self` until cancellation completes so `handle` stays alive
         // and is closed exclusively after GCD guarantees no more eventHandlers will run.
         src.setCancelHandler {
-            self.drainAvailable()
+            self.drainAvailable(maxBytes: Self.maxBytesPerDrain)
             try? self.handle.close()
             self.done.signal()
         }
         src.resume()
     }
 
-    private func drainAvailable() {
+    private func drainAvailable(maxBytes: Int) {
         let fd = handle.fileDescriptor
         guard fd >= 0 else {
             source.cancel()
             return
         }
         var chunk = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let n = Darwin.read(fd, &chunk, chunk.count)
+        var bytesThisDrain = 0
+
+        while bytesThisDrain < maxBytes {
+            lock.lock()
+            let remainingTotal = Self.maxTotalBytes - buffer.count
+            lock.unlock()
+            if remainingTotal <= 0 {
+                source.cancel()
+                return
+            }
+
+            let toRead = min(chunk.count, min(maxBytes - bytesThisDrain, remainingTotal))
+            let n = Darwin.read(fd, &chunk, toRead)
             if n > 0 {
+                bytesThisDrain += n
                 lock.lock()
                 buffer.append(chunk, count: n)
                 lock.unlock()
@@ -296,7 +311,7 @@ final class ADBManager: ObservableObject {
     private var rejectedWirelessSerials: Set<String> = []
     private var unattributedCertRejection: Bool = false
     private var awaitingRejectionSerial: Bool = false
-    private var stderrLineBuffer: String = ""
+    private var stderrByteBuffer = Data()
 
     // Direct ip:port addresses connected as reconnect fallbacks, reconciled against
     // subsequent mDNS snapshots so delayed mDNS auto-connect never leaves duplicates.
@@ -555,16 +570,23 @@ final class ADBManager: ObservableObject {
         rejectedWirelessSerials.removeAll()
         unattributedCertRejection = false
         awaitingRejectionSerial = false
-        stderrLineBuffer = ""
+        stderrByteBuffer.removeAll(keepingCapacity: false)
         updateCertWarningFlag()
     }
 
-    private func processServerStderrChunk(_ text: String) {
-        stderrLineBuffer.append(text)
-        // Carry incomplete trailing lines across reads so markers split across chunks are never lost.
-        while let newlineIdx = stderrLineBuffer.firstIndex(of: "\n") {
-            let line = String(stderrLineBuffer[..<newlineIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
-            stderrLineBuffer.removeSubrange(...newlineIdx)
+    private func processServerStderrData(_ data: Data) {
+        let maxPartialLineBytes = 8192
+        stderrByteBuffer.append(data)
+
+        // Frame on raw LF (0x0A) bytes so partial UTF-8 sequences and CRLF never drop lines.
+        while let newlineIdx = stderrByteBuffer.firstIndex(of: 0x0A) {
+            var lineBytes = stderrByteBuffer[..<newlineIdx]
+            if lineBytes.last == 0x0D {
+                lineBytes = lineBytes.dropLast()
+            }
+            let line = String(decoding: lineBytes, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            stderrByteBuffer.removeSubrange(...newlineIdx)
             guard !line.isEmpty else { continue }
 
             if line.contains("SSLV3_ALERT_CERTIFICATE_UNKNOWN") {
@@ -578,9 +600,10 @@ final class ADBManager: ObservableObject {
                 updateCertWarningFlag()
             }
         }
-        // Prevent unbounded buffer growth if adb emits a huge line without newlines.
-        if stderrLineBuffer.count > 8192 {
-            stderrLineBuffer.removeAll(keepingCapacity: false)
+
+        // Cap retained incomplete line at 8,192 bytes.
+        if stderrByteBuffer.count > maxPartialLineBytes {
+            stderrByteBuffer.removeAll(keepingCapacity: false)
         }
     }
 
@@ -809,9 +832,9 @@ final class ADBManager: ObservableObject {
 
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
+            guard !data.isEmpty else { return }
             Task { @MainActor [weak self] in
-                self?.processServerStderrChunk(text)
+                self?.processServerStderrData(data)
             }
         }
 
