@@ -59,6 +59,17 @@ struct ADBDevice: Identifiable, Equatable, Sendable {
         return String(serial[..<range.lowerBound])
     }
 
+    var endpointHost: String? {
+        guard let ep = resolvedEndpoint else { return nil }
+        return Self.extractHost(from: ep)
+    }
+
+    static func extractHost(from endpoint: String) -> String? {
+        guard let lastColon = endpoint.lastIndex(of: ":") else { return nil }
+        let host = String(endpoint[..<lastColon])
+        return host.isEmpty ? nil : host
+    }
+
     static func looksLikeHostPort(_ value: String) -> Bool {
         guard let lastColon = value.lastIndex(of: ":") else { return false }
         let host = value[..<lastColon]
@@ -76,6 +87,10 @@ struct MDNSService: Equatable, Sendable {
     let address: String
 }
 
+struct MDNSQueryError: Error, Sendable {
+    let message: String
+}
+
 enum DaemonState: Equatable, Sendable {
     case starting
     case running
@@ -83,17 +98,33 @@ enum DaemonState: Equatable, Sendable {
     case error(String)
 }
 
+/// Holds only a reference to the active tracking FD so external callers can unblock `recv`
+/// via `shutdown(SHUT_RDWR)` without ever double-closing the descriptor. The stream worker
+/// owns `close(fd)` exclusively.
 private final class SocketHolder: @unchecked Sendable {
     private let lock = NSLock()
     private var fd: Int32 = -1
+    private var cancelled = false
 
-    func set(_ newFD: Int32) {
+    func resetForNewRun() {
         lock.lock()
-        fd = newFD
+        cancelled = false
         lock.unlock()
     }
 
-    func clear(expected expectedFD: Int32) {
+    /// Registers `newFD` unless already cancelled. Returns `false` if already cancelled.
+    func register(_ newFD: Int32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled {
+            return false
+        }
+        fd = newFD
+        return true
+    }
+
+    /// Unregisters `expectedFD` under the lock before the worker closes it.
+    func unregister(expected expectedFD: Int32) {
         lock.lock()
         if fd == expectedFD {
             fd = -1
@@ -101,14 +132,55 @@ private final class SocketHolder: @unchecked Sendable {
         lock.unlock()
     }
 
-    func closeActive() {
+    /// Unblocks any active `recv`/`send` without closing the FD.
+    func shutdownActive(markCancelled: Bool) {
         lock.lock()
+        if markCancelled {
+            cancelled = true
+        }
         let current = fd
-        fd = -1
-        lock.unlock()
         if current >= 0 {
-            Darwin.shutdown(current, SHUT_RDWR)
-            Darwin.close(current)
+            _ = Darwin.shutdown(current, SHUT_RDWR)
+        }
+        lock.unlock()
+    }
+}
+
+/// Thread-safe handle allowing Swift Task cancellation to terminate a running child `Process`.
+private final class CancellableProcessBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var process: Process?
+    private var cancelled = false
+
+    func attach(_ proc: Process) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled {
+            return false
+        }
+        process = proc
+        return true
+    }
+
+    func detach() {
+        lock.lock()
+        process = nil
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let proc = process
+        lock.unlock()
+        if let proc, proc.isRunning {
+            proc.terminate()
         }
     }
 }
@@ -119,11 +191,16 @@ final class ADBManager: ObservableObject {
     @Published var daemonState: DaemonState = .starting
     @Published var certRejectedWarning: Bool = false
 
+    nonisolated static let serverHost = "127.0.0.1"
+    nonisolated static let serverPort: UInt16 = 5037
+    nonisolated static let serverSocketArg = "tcp:localhost:5037"
+
     let adbPath: String
     private var serverProcess: Process?
     private var stderrPipe: Pipe?
     private var trackerTask: Task<Void, Never>?
     private var isStopping = false
+    private var isReconnecting = false
     private var ownsServerProcess = false
     private let socketHolder = SocketHolder()
 
@@ -164,6 +241,7 @@ final class ADBManager: ObservableObject {
 
     func start() {
         isStopping = false
+        socketHolder.resetForNewRun()
         guard FileManager.default.isExecutableFile(atPath: adbPath) else {
             daemonState = .missingExecutable
             return
@@ -175,7 +253,7 @@ final class ADBManager: ObservableObject {
         isStopping = true
         trackerTask?.cancel()
         trackerTask = nil
-        socketHolder.closeActive()
+        socketHolder.shutdownActive(markCancelled: true)
         if ownsServerProcess, let proc = serverProcess, proc.isRunning {
             proc.terminate()
         }
@@ -189,7 +267,7 @@ final class ADBManager: ObservableObject {
         cachedEndpoints.removeAll()
         inFlightMetadataKeys.removeAll()
         Task.detached { [adbPath] in
-            _ = Self.runADBCommand(adbPath: adbPath, args: ["kill-server"])
+            _ = Self.runADBCommand(adbPath: adbPath, args: ["kill-server"], timeout: 10)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 if let proc = self.serverProcess, proc.isRunning {
@@ -197,74 +275,130 @@ final class ADBManager: ObservableObject {
                 }
                 self.serverProcess = nil
                 self.ownsServerProcess = false
-                self.socketHolder.closeActive()
+                self.socketHolder.shutdownActive(markCancelled: false)
             }
         }
     }
 
     func reconnectDevices() {
-        let currentDevices = self.devices
-        Task.detached { [adbPath] in
-            _ = Self.runADBCommand(adbPath: adbPath, args: ["reconnect", "offline"])
-            let services = Self.fetchMDNSServicesSync(adbPath: adbPath)
-                .filter { $0.serviceType.contains("_adb-tls-connect._tcp") }
+        guard !isReconnecting else { return }
+        isReconnecting = true
 
-            let readyMDNSInstances = Set(
-                currentDevices
-                    .filter(\.isReady)
-                    .compactMap(\.mdnsInstanceName)
-            )
-            let readySerials = Set(
-                currentDevices
-                    .filter(\.isReady)
-                    .map(\.serial)
-            )
-
-            // If both an mDNS transport and a direct ip:port transport exist for the same service,
-            // drop the redundant ip:port duplicate so adb commands don't hit "more than one device".
-            for svc in services where readyMDNSInstances.contains(svc.instance) {
-                if readySerials.contains(svc.address) {
-                    _ = Self.runADBCommand(adbPath: adbPath, args: ["disconnect", svc.address])
+        Task.detached { [weak self, adbPath] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.isReconnecting = false
                 }
             }
 
-            // Only fall back to direct ip:port connect when the device is not already connected via mDNS or IP.
+            _ = Self.runADBCommand(adbPath: adbPath, args: ["reconnect", "offline"], timeout: 10)
+
+            // Fetch a fresh live transport list right before deciding whether fallback connect is needed.
+            let freshDevices = Self.fetchDevicesSync(adbPath: adbPath)
+            guard case .success(let allServices) = Self.fetchMDNSServicesSync(adbPath: adbPath) else {
+                return
+            }
+            let services = allServices.filter { $0.serviceType.contains("_adb-tls-connect._tcp") }
+
+            Self.reconcileDuplicatesSync(adbPath: adbPath, devices: freshDevices, services: services)
+
+            let readyMDNSInstances = Set(freshDevices.filter(\.isReady).compactMap(\.mdnsInstanceName))
+            let readySerials = Set(freshDevices.filter(\.isReady).map(\.serial))
+
+            var connectedFallback = false
             for svc in services {
                 if !readyMDNSInstances.contains(svc.instance) && !readySerials.contains(svc.address) {
-                    _ = Self.runADBCommand(adbPath: adbPath, args: ["connect", svc.address])
+                    _ = Self.runADBCommand(adbPath: adbPath, args: ["connect", svc.address], timeout: 10)
+                    connectedFallback = true
                 }
+            }
+
+            // Reconcile again after fallback connect settles in case mDNS also connected concurrently.
+            if connectedFallback {
+                try? await Task.sleep(for: .milliseconds(600))
+                let postDevices = Self.fetchDevicesSync(adbPath: adbPath)
+                if case .success(let postServices) = Self.fetchMDNSServicesSync(adbPath: adbPath) {
+                    let tlsServices = postServices.filter { $0.serviceType.contains("_adb-tls-connect._tcp") }
+                    Self.reconcileDuplicatesSync(adbPath: adbPath, devices: postDevices, services: tlsServices)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func reconcileDuplicatesSync(
+        adbPath: String,
+        devices: [ADBDevice],
+        services: [MDNSService]
+    ) {
+        let readyMDNSInstances = Set(devices.filter(\.isReady).compactMap(\.mdnsInstanceName))
+        let readySerials = Set(devices.filter(\.isReady).map(\.serial))
+        for svc in services where readyMDNSInstances.contains(svc.instance) {
+            if readySerials.contains(svc.address) {
+                _ = runADBCommand(adbPath: adbPath, args: ["disconnect", svc.address], timeout: 5)
             }
         }
     }
 
     func disconnect(serial: String) {
-        guard devices.first(where: { $0.serial == serial })?.isWireless == true else { return }
+        guard devices.first(where: { $0.serial == serial })?.canStayDisconnected == true else { return }
         Task.detached { [adbPath] in
-            _ = Self.runADBCommand(adbPath: adbPath, args: ["disconnect", serial])
+            _ = Self.runADBCommand(adbPath: adbPath, args: ["disconnect", serial], timeout: 10)
         }
     }
 
-    func fetchMDNSServices() async -> [MDNSService] {
+    func fetchMDNSServices() async -> Result<[MDNSService], MDNSQueryError> {
         let path = adbPath
-        return await Task.detached {
-            Self.fetchMDNSServicesSync(adbPath: path)
-        }.value
+        return await runCancellableADB { box in
+            Self.fetchMDNSServicesSync(adbPath: path, processBox: box)
+        }
     }
 
     func pair(address: String, code: String) async -> (Bool, String) {
         let path = adbPath
-        let result = await Task.detached {
-            Self.runADBCommand(adbPath: path, args: ["pair", address, code])
-        }.value
-        let combined = [result.stdout, result.stderr]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        // Supply the pairing code over stdin (never argv) so credentials are not exposed in ps.
+        let result = await runCancellableADB { box in
+            Self.runADBCommand(
+                adbPath: path,
+                args: ["pair", address],
+                stdinData: Data((code + "\n").utf8),
+                timeout: 30,
+                processBox: box
+            )
+        }
+
+        if result.timedOut {
+            return (false, "Pairing timed out waiting for response from \(address).")
+        }
+        if result.cancelled {
+            return (false, "Pairing cancelled.")
+        }
+
+        let cleanedStdout = result.stdout
+            .replacingOccurrences(of: "Enter pairing code:", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedStderr = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let combined = [cleanedStdout, cleanedStderr]
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
+
         let ok = result.exitCode == 0 && combined.localizedCaseInsensitiveContains("successfully paired")
         if ok {
             certRejectedWarning = false
         }
         return (ok, combined.isEmpty ? (ok ? "Successfully paired." : "Pairing failed.") : combined)
+    }
+
+    private func runCancellableADB<T: Sendable>(
+        _ work: @escaping @Sendable (CancellableProcessBox) -> T
+    ) async -> T {
+        let box = CancellableProcessBox()
+        return await withTaskCancellationHandler {
+            await Task.detached(priority: .userInitiated) {
+                work(box)
+            }.value
+        } onCancel: {
+            box.cancel()
+        }
     }
 
     // MARK: - Device Metadata Resolution (off menu tracking)
@@ -291,9 +425,6 @@ final class ADBManager: ObservableObject {
         }
 
         self.devices = enriched
-        if enriched.contains(where: \.isReady) {
-            self.certRejectedWarning = false
-        }
 
         for dev in enriched where dev.isReady {
             let key = metadataKey(for: dev)
@@ -331,7 +462,7 @@ final class ADBManager: ObservableObject {
     }
 
     private nonisolated static func queryFriendlyNameSync(adbPath: String, device: ADBDevice) -> String? {
-        var selectorArgs: [String]
+        let selectorArgs: [String]
         if let tid = device.transportId, !tid.isEmpty {
             selectorArgs = ["-t", tid]
         } else {
@@ -342,7 +473,7 @@ final class ADBManager: ObservableObject {
             "shell",
             "echo \"M:$(getprop ro.product.marketname)\"; echo \"O:$(getprop ro.vendor.oplus.market.name)\"; echo \"B:$(getprop ro.product.manufacturer)\"; echo \"D:$(getprop ro.product.model)\""
         ]
-        let res = runADBCommand(adbPath: adbPath, args: cmd)
+        let res = runADBCommand(adbPath: adbPath, args: cmd, timeout: 5)
         guard res.exitCode == 0 else { return nil }
 
         var marketName = ""
@@ -388,7 +519,7 @@ final class ADBManager: ObservableObject {
             return device.serial
         }
         guard let instance = device.mdnsInstanceName else { return nil }
-        let services = fetchMDNSServicesSync(adbPath: adbPath)
+        guard case .success(let services) = fetchMDNSServicesSync(adbPath: adbPath) else { return nil }
         if let match = services.first(where: {
             $0.instance == instance && $0.serviceType.contains("_adb-tls-connect._tcp")
         }) {
@@ -404,19 +535,15 @@ final class ADBManager: ObservableObject {
         if let proc = serverProcess, proc.isRunning {
             return
         }
-        if Self.canConnectToPort5037() {
+        if Self.canConnectToServerPort() {
             ownsServerProcess = false
             return
         }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: adbPath)
-        proc.arguments = ["server", "nodaemon"]
-
-        var env = ProcessInfo.processInfo.environment
-        env["HOME"] = NSHomeDirectory()
-        env["ADB_MDNS_AUTO_CONNECT"] = "adb-tls-connect"
-        proc.environment = env
+        proc.arguments = ["-L", Self.serverSocketArg, "server", "nodaemon"]
+        proc.environment = Self.sanitizedADBEnvironment()
 
         let errPipe = Pipe()
         proc.standardError = errPipe
@@ -427,10 +554,7 @@ final class ADBManager: ObservableObject {
             guard !data.isEmpty, let text = String(data: data, encoding: .utf8) else { return }
             if text.contains("SSLV3_ALERT_CERTIFICATE_UNKNOWN") {
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.connectedCount == 0 {
-                        self.certRejectedWarning = true
-                    }
+                    self?.certRejectedWarning = true
                 }
             } else if text.contains("Handshake succeeded") {
                 Task { @MainActor [weak self] in
@@ -470,21 +594,19 @@ final class ADBManager: ObservableObject {
 
                 self.ensureServerRunning()
 
-                let connected = await Task.detached { () -> Bool in
+                let reachable = await Task.detached { () -> Bool in
                     for _ in 0..<15 {
-                        if Self.canConnectToPort5037() { return true }
+                        if Self.canConnectToServerPort() { return true }
                         try? await Task.sleep(for: .milliseconds(150))
                     }
                     return false
                 }.value
 
-                if !connected {
+                if !reachable {
                     self.daemonState = .starting
                     try? await Task.sleep(for: .seconds(2))
                     continue
                 }
-
-                self.daemonState = .running
 
                 await self.streamTrackDevices()
 
@@ -505,11 +627,18 @@ final class ADBManager: ObservableObject {
                 let fd = Self.openADBServerSocket()
                 guard fd >= 0 else { return }
 
-                self.socketHolder.set(fd)
+                // Worker has sole ownership of closing `fd`.
+                guard self.socketHolder.register(fd) else {
+                    Darwin.close(fd)
+                    return
+                }
                 defer {
-                    self.socketHolder.clear(expected: fd)
+                    self.socketHolder.unregister(expected: fd)
                     Darwin.close(fd)
                 }
+
+                // Apply a bounded timeout for the initial protocol handshake and first snapshot.
+                Self.setSocketTimeout(fd: fd, seconds: 5)
 
                 let command = "host:track-devices-l"
                 let packet = String(format: "%04x%@", command.utf8.count, command)
@@ -519,9 +648,11 @@ final class ADBManager: ObservableObject {
                     return
                 }
 
+                var receivedInitialSnapshot = false
+
                 while true {
                     guard let lenHex = Self.readExactString(fd: fd, count: 4),
-                          let payloadLen = Int(lenHex, radix: 16) else {
+                          let payloadLen = Self.parseStrictHexLength(lenHex) else {
                         break
                     }
 
@@ -535,26 +666,56 @@ final class ADBManager: ObservableObject {
                         payload = text
                     }
 
+                    if !receivedInitialSnapshot {
+                        receivedInitialSnapshot = true
+                        // Clear read timeout so the idle event stream can wait indefinitely.
+                        Self.setSocketTimeout(fd: fd, seconds: 0)
+                    }
+
                     let parsed = Self.parseTrackDevicesPayload(payload)
                     Task { @MainActor [weak self] in
-                        self?.applyDeviceSnapshot(parsed)
+                        guard let self else { return }
+                        if self.daemonState != .running {
+                            self.daemonState = .running
+                        }
+                        self.applyDeviceSnapshot(parsed)
                     }
                 }
             }
         }
     }
 
-    // MARK: - Low-level helpers
+    // MARK: - Low-level socket & process helpers
+
+    private nonisolated static func sanitizedADBEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = NSHomeDirectory()
+        env["ADB_MDNS_AUTO_CONNECT"] = "adb-tls-connect"
+        env.removeValue(forKey: "ADB_SERVER_SOCKET")
+        env.removeValue(forKey: "ANDROID_ADB_SERVER_ADDRESS")
+        env.removeValue(forKey: "ANDROID_ADB_SERVER_PORT")
+        return env
+    }
 
     private nonisolated static func openADBServerSocket() -> Int32 {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return -1 }
 
+        // Prevent SIGPIPE from killing the app if a write races socket teardown.
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(5037).bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = serverPort.bigEndian
+        addr.sin_addr.s_addr = inet_addr(serverHost)
 
         let res = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -568,13 +729,48 @@ final class ADBManager: ObservableObject {
         return fd
     }
 
-    private nonisolated static func canConnectToPort5037() -> Bool {
+    private nonisolated static func setSocketTimeout(fd: Int32, seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        _ = Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &tv,
+            socklen_t(MemoryLayout<timeval>.size)
+        )
+        _ = Darwin.setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            &tv,
+            socklen_t(MemoryLayout<timeval>.size)
+        )
+    }
+
+    private nonisolated static func canConnectToServerPort() -> Bool {
         let fd = openADBServerSocket()
         if fd >= 0 {
             Darwin.close(fd)
             return true
         }
         return false
+    }
+
+    private nonisolated static func parseStrictHexLength(_ hex: String) -> Int? {
+        let bytes = Array(hex.utf8)
+        guard bytes.count == 4 else { return nil }
+        var value = 0
+        for b in bytes {
+            let nibble: Int
+            switch b {
+            case 48...57: nibble = Int(b - 48)       // '0'...'9'
+            case 65...70: nibble = Int(b - 65) + 10  // 'A'...'F'
+            case 97...102: nibble = Int(b - 97) + 10 // 'a'...'f'
+            default: return nil
+            }
+            value = (value << 4) | nibble
+        }
+        return value
     }
 
     private nonisolated static func writeAll(fd: Int32, string: String) -> Bool {
@@ -591,6 +787,8 @@ final class ADBManager: ObservableObject {
     }
 
     private nonisolated static func readExactString(fd: Int32, count: Int) -> String? {
+        guard count >= 0 else { return nil }
+        if count == 0 { return "" }
         var buffer = [UInt8](repeating: 0, count: count)
         var offset = 0
         while offset < count {
@@ -644,9 +842,38 @@ final class ADBManager: ObservableObject {
         return result
     }
 
-    private nonisolated static func fetchMDNSServicesSync(adbPath: String) -> [MDNSService] {
-        let res = runADBCommand(adbPath: adbPath, args: ["mdns", "services"])
+    private nonisolated static func fetchDevicesSync(adbPath: String) -> [ADBDevice] {
+        let res = runADBCommand(adbPath: adbPath, args: ["devices", "-l"], timeout: 5)
         guard res.exitCode == 0 else { return [] }
+        let lines = res.stdout.split(whereSeparator: \.isNewline)
+            .filter { !$0.hasPrefix("List of devices") }
+            .joined(separator: "\n")
+        return parseTrackDevicesPayload(lines)
+    }
+
+    private nonisolated static func fetchMDNSServicesSync(
+        adbPath: String,
+        processBox: CancellableProcessBox? = nil
+    ) -> Result<[MDNSService], MDNSQueryError> {
+        let res = runADBCommand(
+            adbPath: adbPath,
+            args: ["mdns", "services"],
+            timeout: 5,
+            processBox: processBox
+        )
+        if res.cancelled {
+            return .failure(MDNSQueryError(message: "Cancelled"))
+        }
+        if res.timedOut {
+            return .failure(MDNSQueryError(message: "adb mdns services timed out."))
+        }
+        guard res.exitCode == 0 else {
+            let msg = [res.stderr, res.stdout]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty }) ?? "adb mdns services exited with status \(res.exitCode)."
+            return .failure(MDNSQueryError(message: msg))
+        }
+
         var services: [MDNSService] = []
         for rawLine in res.stdout.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
@@ -659,37 +886,117 @@ final class ADBManager: ObservableObject {
                 address: cols[cols.count - 1]
             ))
         }
-        return services
+        return .success(services)
     }
 
-    private nonisolated static func runADBCommand(adbPath: String, args: [String]) -> (exitCode: Int32, stdout: String, stderr: String) {
+    private struct CommandResult: Sendable {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+        let timedOut: Bool
+        let cancelled: Bool
+    }
+
+    private nonisolated static func runADBCommand(
+        adbPath: String,
+        args: [String],
+        stdinData: Data? = nil,
+        timeout: TimeInterval = 10,
+        processBox: CancellableProcessBox? = nil
+    ) -> CommandResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: adbPath)
-        proc.arguments = args
-
-        var env = ProcessInfo.processInfo.environment
-        env["HOME"] = NSHomeDirectory()
-        env["ADB_MDNS_AUTO_CONNECT"] = "adb-tls-connect"
-        proc.environment = env
+        proc.arguments = ["-L", serverSocketArg] + args
+        proc.environment = sanitizedADBEnvironment()
 
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
-        do {
-            try proc.run()
-            proc.waitUntilExit()
-        } catch {
-            return (-1, "", error.localizedDescription)
+        let inPipe: Pipe?
+        if stdinData != nil {
+            let pipe = Pipe()
+            proc.standardInput = pipe
+            inPipe = pipe
+        } else {
+            proc.standardInput = FileHandle.nullDevice
+            inPipe = nil
         }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        return (
-            proc.terminationStatus,
-            String(data: outData, encoding: .utf8) ?? "",
-            String(data: errData, encoding: .utf8) ?? ""
+        if let processBox, !processBox.attach(proc) {
+            return CommandResult(exitCode: -1, stdout: "", stderr: "", timedOut: false, cancelled: true)
+        }
+        defer { processBox?.detach() }
+
+        do {
+            try proc.run()
+        } catch {
+            return CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription, timedOut: false, cancelled: false)
+        }
+
+        if let inPipe, let stdinData {
+            DispatchQueue.global(qos: .userInitiated).async {
+                inPipe.fileHandleForWriting.write(stdinData)
+                try? inPipe.fileHandleForWriting.close()
+            }
+        }
+
+        // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
+        final class DataBox: @unchecked Sendable {
+            var data = Data()
+        }
+        let outBox = DataBox()
+        let errBox = DataBox()
+        let ioGroup = DispatchGroup()
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            ioGroup.leave()
+        }
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            ioGroup.leave()
+        }
+
+        final class TimeoutFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func mark() { lock.lock(); value = true; lock.unlock() }
+            var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let timedOutFlag = TimeoutFlag()
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            if proc.isRunning {
+                timedOutFlag.mark()
+                proc.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                    if proc.isRunning {
+                        kill(proc.processIdentifier, SIGKILL)
+                    }
+                }
+            }
+        }
+        timer.resume()
+
+        proc.waitUntilExit()
+        timer.cancel()
+        ioGroup.wait()
+
+        let wasTimedOut = timedOutFlag.isSet
+        let wasCancelled = !wasTimedOut && (processBox?.isCancelled == true)
+        return CommandResult(
+            exitCode: proc.terminationStatus,
+            stdout: String(data: outBox.data, encoding: .utf8) ?? "",
+            stderr: String(data: errBox.data, encoding: .utf8) ?? "",
+            timedOut: wasTimedOut,
+            cancelled: wasCancelled
         )
     }
 }

@@ -6,6 +6,7 @@ APP_NAME="ADB Auto Connect"
 INSTALL_DIR="$HOME/Applications"
 APP_BUNDLE="$INSTALL_DIR/$APP_NAME.app"
 BUILD_DIR="$SCRIPT_DIR/.build"
+STAGING_APP="$BUILD_DIR/$APP_NAME.app"
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR" "$INSTALL_DIR"
@@ -30,14 +31,30 @@ echo "Generating app icon..."
 swift "$SCRIPT_DIR/scripts/generate-icon.swift" "$BUILD_DIR/AppIcon.iconset"
 iconutil -c icns "$BUILD_DIR/AppIcon.iconset" -o "$BUILD_DIR/AppIcon.icns"
 
-echo "Assembling $APP_BUNDLE..."
-rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
-cp "$BUILD_DIR/ADBAutoConnect" "$APP_BUNDLE/Contents/MacOS/ADBAutoConnect"
-cp "$SCRIPT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-cp "$BUILD_DIR/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+echo "Assembling staging bundle..."
+mkdir -p "$STAGING_APP/Contents/MacOS" "$STAGING_APP/Contents/Resources"
+cp "$BUILD_DIR/ADBAutoConnect" "$STAGING_APP/Contents/MacOS/ADBAutoConnect"
+cp "$SCRIPT_DIR/Resources/Info.plist" "$STAGING_APP/Contents/Info.plist"
+cp "$BUILD_DIR/AppIcon.icns" "$STAGING_APP/Contents/Resources/AppIcon.icns"
 
-echo "Ad-hoc code signing..."
-codesign --force --deep --sign - --identifier "com.harshvyas.adb-auto-connect" "$APP_BUNDLE"
+echo "Ad-hoc code signing and verifying..."
+codesign --force --deep --sign - --identifier "com.harshvyas.adb-auto-connect" "$STAGING_APP"
+codesign --verify --deep --strict "$STAGING_APP"
+
+echo "Installing to $APP_BUNDLE..."
+BACKUP_APP="$INSTALL_DIR/.$APP_NAME.backup.$$.app"
+restore_backup() {
+  if [[ -d "$BACKUP_APP" && ! -d "$APP_BUNDLE" ]]; then
+    mv "$BACKUP_APP" "$APP_BUNDLE"
+  fi
+}
+trap restore_backup ERR
+
+if [[ -d "$APP_BUNDLE" ]]; then
+  mv "$APP_BUNDLE" "$BACKUP_APP"
+fi
+mv "$STAGING_APP" "$APP_BUNDLE"
+rm -rf "$BACKUP_APP"
+trap - ERR
 
 echo "Installed: $APP_BUNDLE"

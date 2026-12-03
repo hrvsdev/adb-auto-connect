@@ -5,27 +5,45 @@ import Combine
 
 @MainActor
 final class LoginItemManager: ObservableObject {
-    @Published var isEnabled: Bool = false
+    @Published var status: SMAppService.Status = .notRegistered
+
+    var isEnabled: Bool {
+        status == .enabled
+    }
+
+    var requiresApproval: Bool {
+        status == .requiresApproval
+    }
 
     init() {
         refresh()
     }
 
     func refresh() {
-        isEnabled = (SMAppService.mainApp.status == .enabled)
+        status = SMAppService.mainApp.status
     }
 
-    func setEnabled(_ enable: Bool) {
+    func toggleOrApprove() {
+        refresh()
+        if status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+            return
+        }
+
         do {
-            if enable {
-                try SMAppService.mainApp.register()
-            } else {
+            if status == .enabled {
                 try SMAppService.mainApp.unregister()
+            } else {
+                try SMAppService.mainApp.register()
             }
         } catch {
             NSLog("ADB Auto Connect: SMAppService error: \(error.localizedDescription)")
         }
+
         refresh()
+        if status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        }
     }
 }
 

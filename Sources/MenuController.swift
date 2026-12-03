@@ -199,7 +199,14 @@ final class MenuController: NSObject, NSMenuDelegate {
         pairItem.isEnabled = (adb.daemonState != .missingExecutable)
         reconnectItem.isEnabled = (adb.daemonState == .running)
         restartItem.isEnabled = (adb.daemonState != .missingExecutable)
-        loginMenuItem.state = loginItem.isEnabled ? .on : .off
+
+        if loginItem.requiresApproval {
+            loginMenuItem.title = "Launch at Login (Approval Required…)"
+            loginMenuItem.state = .off
+        } else {
+            loginMenuItem.title = "Launch at Login"
+            loginMenuItem.state = loginItem.isEnabled ? .on : .off
+        }
 
         let endIdx = menu.index(of: devicesEndSeparator)
         guard endIdx >= 1 else { return }
@@ -209,11 +216,11 @@ final class MenuController: NSObject, NSMenuDelegate {
             : []
 
         let snapshot = adb.devices
-        let showingDevices = isShowingDevicesList(snapshot)
+        let showingPureDevicesList = isShowingDevicesList(snapshot) && !adb.certRejectedWarning
 
-        // Fast path: same device serials in same order -> update titles & submenus in place
-        // without disrupting hover/submenu tracking.
-        if showingDevices {
+        // Fast path: same device serials in same order (and no cert warning appended) ->
+        // update titles & submenus in place without disrupting hover/submenu tracking.
+        if showingPureDevicesList {
             let existingSerials = existingDynamic.compactMap { $0.representedObject as? String }
             let newSerials = snapshot.map(\.serial)
             if existingSerials.count == existingDynamic.count && existingSerials == newSerials {
@@ -260,14 +267,16 @@ final class MenuController: NSObject, NSMenuDelegate {
         case .starting where snapshot.isEmpty:
             return [disabledInfoItem("Starting ADB…")]
         default:
+            var items: [NSMenuItem]
             if snapshot.isEmpty {
-                var items = [disabledInfoItem("No devices connected")]
-                if adb.certRejectedWarning {
-                    items.append(disabledInfoItem("Pairing rejected — pair again below"))
-                }
-                return items
+                items = [disabledInfoItem("No devices connected")]
+            } else {
+                items = snapshot.map(makeDeviceItem(_:))
             }
-            return snapshot.map(makeDeviceItem(_:))
+            if adb.certRejectedWarning {
+                items.append(disabledInfoItem("Wireless pairing rejected — pair again below"))
+            }
+            return items
         }
     }
 
@@ -349,7 +358,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     }
 
     @objc private func handleToggleLoginItem(_ sender: Any?) {
-        loginItem.setEnabled(!loginItem.isEnabled)
+        loginItem.toggleOrApprove()
     }
 
     @objc private func handleCopyString(_ sender: NSMenuItem) {

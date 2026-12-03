@@ -49,8 +49,14 @@ final class QRPairingViewModel: ObservableObject {
     private let adb: ADBManager
     private var sessionID = UUID()
     private var pollTask: Task<Void, Never>?
+    private var activePairTask: Task<Void, Never>?
+    private var reconnectFallbackTask: Task<Void, Never>?
     private var devicesCancellable: AnyCancellable?
-    private var baselineReadySerials: Set<String> = []
+
+    // Correlation state for the phone currently being paired
+    private var baselineReadyWirelessSerials: Set<String> = []
+    private var pairedHost: String?
+    private var matchedPairedSerial: String?
 
     init(adb: ADBManager) {
         self.adb = adb
@@ -72,17 +78,6 @@ final class QRPairingViewModel: ObservableObject {
         return false
     }
 
-    var isCurrentModePaired: Bool {
-        switch mode {
-        case .qr:
-            if case .paired = qrPhase { return true }
-            return false
-        case .code:
-            if case .paired = manualPhase { return true }
-            return false
-        }
-    }
-
     func onWindowAppear() {
         mode = .qr
         startNewQRSession()
@@ -92,6 +87,12 @@ final class QRPairingViewModel: ObservableObject {
         sessionID = UUID()
         pollTask?.cancel()
         pollTask = nil
+        activePairTask?.cancel()
+        activePairTask = nil
+        reconnectFallbackTask?.cancel()
+        reconnectFallbackTask = nil
+        pairedHost = nil
+        matchedPairedSerial = nil
     }
 
     private func handleModeChanged() {
@@ -112,39 +113,76 @@ final class QRPairingViewModel: ObservableObject {
         invalidateSession()
         let activeSession = sessionID
         showQRDetails = false
-        qrPhase = .waiting
-        baselineReadySerials = Set(adb.readyDevices.map(\.serial))
+        qrImage = nil
+        baselineReadyWirelessSerials = Set(adb.readyDevices.filter(\.isWireless).map(\.serial))
 
-        let svc = "studio-" + randomHex(bytes: 5)
-        let pass = randomHex(bytes: 6)
+        guard let svcHex = randomHex(bytes: 5), let pass = randomHex(bytes: 6) else {
+            qrPhase = .failed(
+                summary: "Could not generate secure pairing credentials. Try again.",
+                details: "SecRandomCopyBytes failed to provide cryptographically secure random bytes."
+            )
+            return
+        }
+
+        let svc = "studio-" + svcHex
         let payload = "WIFI:T:ADB;S:\(svc);P:\(pass);;"
-        qrImage = Self.makeCrispQRCode(from: payload, targetPoints: 200, quietZoneModules: 4)
+        guard let image = Self.makeCrispQRCode(from: payload, targetPoints: 200, quietZoneModules: 4) else {
+            qrPhase = .failed(
+                summary: "Could not render the QR code. Try again or use Pairing Code.",
+                details: "CoreImage QR code generation returned nil."
+            )
+            return
+        }
+
+        qrImage = image
+        qrPhase = .waiting
 
         pollTask = Task { [weak self] in
+            var consecutiveFailures = 0
+            let backoffMs: [Int] = [800, 1600, 3200]
+
             while !Task.isCancelled {
                 guard let self, self.sessionID == activeSession else { return }
-                let services = await self.adb.fetchMDNSServices()
+                let result = await self.adb.fetchMDNSServices()
                 guard !Task.isCancelled, self.sessionID == activeSession else { return }
 
-                if let match = services.first(where: {
-                    $0.instance == svc && $0.serviceType.contains("_adb-tls-pairing._tcp")
-                }) {
-                    self.qrPhase = .pairing
-                    let (ok, details) = await self.adb.pair(address: match.address, code: pass)
-                    guard !Task.isCancelled, self.sessionID == activeSession else { return }
+                switch result {
+                case .success(let services):
+                    consecutiveFailures = 0
+                    if let match = services.first(where: {
+                        $0.instance == svc && $0.serviceType.contains("_adb-tls-pairing._tcp")
+                    }) {
+                        self.qrPhase = .pairing
+                        self.pairedHost = ADBDevice.extractHost(from: match.address)
 
-                    if ok {
-                        self.qrPhase = .paired(connectedDeviceName: self.detectConnectedDeviceName())
-                        self.scheduleReconnectFallback(for: activeSession)
-                    } else {
-                        self.qrPhase = .failed(
-                            summary: Self.shortFailureSummary(details),
-                            details: details
-                        )
+                        let (ok, details) = await self.adb.pair(address: match.address, code: pass)
+                        guard !Task.isCancelled, self.sessionID == activeSession else { return }
+
+                        if ok {
+                            self.qrPhase = .paired(connectedDeviceName: self.detectPairedWirelessDeviceName())
+                            self.scheduleReconnectFallback(for: activeSession)
+                        } else {
+                            self.qrPhase = .failed(
+                                summary: Self.shortFailureSummary(details),
+                                details: details
+                            )
+                        }
+                        return
                     }
-                    return
+                    try? await Task.sleep(for: .milliseconds(800))
+
+                case .failure(let err):
+                    consecutiveFailures += 1
+                    if consecutiveFailures >= 3 {
+                        self.qrPhase = .failed(
+                            summary: "Could not listen for QR scans via ADB mDNS. Try Pairing Code or restart ADB.",
+                            details: err.message
+                        )
+                        return
+                    }
+                    let delay = backoffMs[min(consecutiveFailures - 1, backoffMs.count - 1)]
+                    try? await Task.sleep(for: .milliseconds(delay))
                 }
-                try? await Task.sleep(for: .milliseconds(800))
             }
         }
     }
@@ -159,15 +197,16 @@ final class QRPairingViewModel: ObservableObject {
         let activeSession = sessionID
         showManualDetails = false
         manualPhase = .pairing
-        baselineReadySerials = Set(adb.readyDevices.map(\.serial))
+        baselineReadyWirelessSerials = Set(adb.readyDevices.filter(\.isWireless).map(\.serial))
+        pairedHost = ADBDevice.extractHost(from: addr)
 
-        Task { [weak self] in
+        activePairTask = Task { [weak self] in
             guard let self else { return }
             let (ok, details) = await self.adb.pair(address: addr, code: code)
-            guard self.sessionID == activeSession else { return }
+            guard !Task.isCancelled, self.sessionID == activeSession else { return }
 
             if ok {
-                self.manualPhase = .paired(connectedDeviceName: self.detectConnectedDeviceName())
+                self.manualPhase = .paired(connectedDeviceName: self.detectPairedWirelessDeviceName())
                 self.scheduleReconnectFallback(for: activeSession)
             } else {
                 self.manualPhase = .failed(
@@ -179,10 +218,11 @@ final class QRPairingViewModel: ObservableObject {
     }
 
     private func scheduleReconnectFallback(for activeSession: UUID) {
-        Task { [weak self] in
+        reconnectFallbackTask?.cancel()
+        reconnectFallbackTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            guard let self, self.sessionID == activeSession else { return }
-            if self.detectConnectedDeviceName() == nil {
+            guard let self, !Task.isCancelled, self.sessionID == activeSession else { return }
+            if self.detectPairedWirelessDeviceName() == nil {
                 self.adb.reconnectDevices()
             }
         }
@@ -191,37 +231,55 @@ final class QRPairingViewModel: ObservableObject {
     private func refreshConnectedDeviceIfPaired() {
         switch qrPhase {
         case .paired:
-            if let name = detectConnectedDeviceName() {
-                qrPhase = .paired(connectedDeviceName: name)
-            }
+            qrPhase = .paired(connectedDeviceName: detectPairedWirelessDeviceName())
         default:
             break
         }
 
         switch manualPhase {
         case .paired:
-            if let name = detectConnectedDeviceName() {
-                manualPhase = .paired(connectedDeviceName: name)
-            }
+            manualPhase = .paired(connectedDeviceName: detectPairedWirelessDeviceName())
         default:
             break
         }
     }
 
-    private func detectConnectedDeviceName() -> String? {
-        let ready = adb.readyDevices
-        if let newlyConnected = ready.first(where: { !baselineReadySerials.contains($0.serial) }) {
-            return newlyConnected.displayName
+    /// Correlates only ready *wireless* transports to the phone that was paired in this session.
+    /// Never matches USB devices or an unrelated already-connected Wi-Fi phone, and clears if disconnected.
+    private func detectPairedWirelessDeviceName() -> String? {
+        let readyWireless = adb.readyDevices.filter(\.isWireless)
+
+        // 1. If we already correlated a specific serial for this session, track it strictly.
+        if let serial = matchedPairedSerial {
+            if let existing = readyWireless.first(where: { $0.serial == serial }) {
+                return existing.displayName
+            }
+            matchedPairedSerial = nil
         }
-        if let wireless = ready.first(where: \.isWireless) {
-            return wireless.displayName
+
+        // 2. Prefer a ready wireless device whose resolved endpoint host matches the paired IP.
+        if let host = pairedHost {
+            let hostMatches = readyWireless.filter { $0.endpointHost == host }
+            if hostMatches.count == 1, let match = hostMatches.first {
+                matchedPairedSerial = match.serial
+                return match.displayName
+            }
         }
+
+        // 3. Otherwise, accept a newly connected wireless transport only when unambiguous.
+        let newlyConnected = readyWireless.filter { !baselineReadyWirelessSerials.contains($0.serial) }
+        if newlyConnected.count == 1, let match = newlyConnected.first {
+            matchedPairedSerial = match.serial
+            return match.displayName
+        }
+
         return nil
     }
 
-    private func randomHex(bytes: Int) -> String {
+    private func randomHex(bytes: Int) -> String? {
         var data = [UInt8](repeating: 0, count: bytes)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes, &data)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes, &data)
+        guard status == errSecSuccess else { return nil }
         return data.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -235,7 +293,6 @@ final class QRPairingViewModel: ObservableObject {
               (1...65535).contains(port) else {
             return false
         }
-        // Reject bare colons or invalid bracketless IPv6
         if host.contains(":") {
             return host.hasPrefix("[") && host.hasSuffix("]") && host.count > 2
         }
@@ -249,6 +306,9 @@ final class QRPairingViewModel: ObservableObject {
 
     private static func shortFailureSummary(_ details: String) -> String {
         let lower = details.lowercased()
+        if lower.contains("timed out") {
+            return "Pairing timed out. Check that the phone pairing screen is still open and try again."
+        }
         if lower.contains("failed to connect") || lower.contains("connection refused") {
             return "Could not reach the phone. Check that both devices are on the same Wi-Fi network and the pairing dialog is still open."
         }
@@ -557,7 +617,6 @@ struct QRPairingView: View {
     }
 }
 
-// Native NSTextField wrapper supporting reliable focus, paste, Tab, and leading-zero preservation.
 private struct NativeTextField: NSViewRepresentable {
     let placeholder: String
     @Binding var text: String
