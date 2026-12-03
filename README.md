@@ -17,13 +17,23 @@ Modern `adb` already supports mDNS auto-connect (`_adb-tls-connect._tcp`) and QR
 
 ## Install
 
-### Homebrew (recommended)
+### One-line installer (no Gatekeeper popup)
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/hrvsdev/adb-auto-connect/main/install.sh | bash
+```
+
+### Homebrew
+
+```bash
+brew tap hrvsdev/tap
+brew trust hrvsdev/tap
 brew install --cask hrvsdev/tap/adb-auto-connect
 ```
 
-Because the release binary is ad-hoc signed (no Apple Developer notarization), clear macOS Gatekeeper quarantine once before first launch:
+### Direct Download (DMG / ZIP)
+
+Download `ADBAutoConnect-v*.dmg` from [GitHub Releases](https://github.com/hrvsdev/adb-auto-connect/releases/latest) and drag **ADB Auto Connect.app** to **Applications**. Because browser downloads are quarantined by macOS and the app is ad-hoc signed, clear quarantine once before first launch:
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/ADB Auto Connect.app"
