@@ -54,7 +54,6 @@ final class QRPairingViewModel: ObservableObject {
     private var devicesCancellable: AnyCancellable?
 
     // Correlation state for the phone currently being paired
-    private var baselineReadyWirelessSerials: Set<String> = []
     private var pairedHost: String?
     private var matchedPairedSerial: String?
 
@@ -114,7 +113,6 @@ final class QRPairingViewModel: ObservableObject {
         let activeSession = sessionID
         showQRDetails = false
         qrImage = nil
-        baselineReadyWirelessSerials = Set(adb.readyDevices.filter(\.isWireless).map(\.serial))
 
         guard let svcHex = randomHex(bytes: 5), let pass = randomHex(bytes: 6) else {
             qrPhase = .failed(
@@ -197,7 +195,6 @@ final class QRPairingViewModel: ObservableObject {
         let activeSession = sessionID
         showManualDetails = false
         manualPhase = .pairing
-        baselineReadyWirelessSerials = Set(adb.readyDevices.filter(\.isWireless).map(\.serial))
         pairedHost = ADBDevice.extractHost(from: addr)
 
         activePairTask = Task { [weak self] in
@@ -244,31 +241,23 @@ final class QRPairingViewModel: ObservableObject {
         }
     }
 
-    /// Correlates only ready *wireless* transports to the phone that was paired in this session.
-    /// Never matches USB devices or an unrelated already-connected Wi-Fi phone, and clears if disconnected.
+    /// Correlates only ready wireless transports backed by positive host evidence matching
+    /// the phone paired in this session. Never guesses an unrelated phone and clears on disconnect.
     private func detectPairedWirelessDeviceName() -> String? {
+        guard let host = pairedHost else { return nil }
         let readyWireless = adb.readyDevices.filter(\.isWireless)
 
-        // 1. If we already correlated a specific serial for this session, track it strictly.
+        // 1. If we already correlated a serial for this session, ensure it is still ready with matching host.
         if let serial = matchedPairedSerial {
-            if let existing = readyWireless.first(where: { $0.serial == serial }) {
+            if let existing = readyWireless.first(where: { $0.serial == serial && $0.endpointHost == host }) {
                 return existing.displayName
             }
             matchedPairedSerial = nil
         }
 
-        // 2. Prefer a ready wireless device whose resolved endpoint host matches the paired IP.
-        if let host = pairedHost {
-            let hostMatches = readyWireless.filter { $0.endpointHost == host }
-            if hostMatches.count == 1, let match = hostMatches.first {
-                matchedPairedSerial = match.serial
-                return match.displayName
-            }
-        }
-
-        // 3. Otherwise, accept a newly connected wireless transport only when unambiguous.
-        let newlyConnected = readyWireless.filter { !baselineReadyWirelessSerials.contains($0.serial) }
-        if newlyConnected.count == 1, let match = newlyConnected.first {
+        // 2. Match strictly by resolved wireless endpoint host == pairedHost.
+        let hostMatches = readyWireless.filter { $0.endpointHost == host }
+        if hostMatches.count == 1, let match = hostMatches.first {
             matchedPairedSerial = match.serial
             return match.displayName
         }

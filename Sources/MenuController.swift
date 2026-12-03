@@ -135,10 +135,10 @@ final class MenuController: NSObject, NSMenuDelegate {
         case .starting:
             style = .idle
         case .running:
-            if adb.connectedCount > 0 {
-                style = .connected
-            } else if adb.certRejectedWarning {
+            if adb.certRejectedWarning {
                 style = .warning
+            } else if adb.connectedCount > 0 {
+                style = .connected
             } else {
                 style = .idle
             }
@@ -174,10 +174,16 @@ final class MenuController: NSObject, NSMenuDelegate {
             }
             let wireless = adb.wirelessConnectedCount
             let deviceWord = total == 1 ? "device" : "devices"
+            let base: String
             if wireless > 0 {
-                return "\(total) \(deviceWord) connected, \(wireless) wireless"
+                base = "\(total) \(deviceWord) connected, \(wireless) wireless"
+            } else {
+                base = "\(total) \(deviceWord) connected"
             }
-            return "\(total) \(deviceWord) connected"
+            if adb.certRejectedWarning {
+                return "\(base); wireless pairing rejected"
+            }
+            return base
         }
     }
 

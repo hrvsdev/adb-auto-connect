@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 import ServiceManagement
 import Combine
 
@@ -102,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuController: MenuController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Darwin.signal(SIGPIPE, SIG_IGN)
         NSApp.setActivationPolicy(.accessory)
         setupMainMenuForShortcuts()
 
