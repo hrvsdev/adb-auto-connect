@@ -14,6 +14,7 @@ DIST_DIR="$SCRIPT_DIR/dist"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/adb-auto-connect-release.XXXXXX")"
 STAGING_APP="$STAGE_DIR/$APP_NAME.app"
 ZIP_PATH="$DIST_DIR/ADBAutoConnect-v${VERSION}.zip"
+DMG_PATH="$DIST_DIR/ADBAutoConnect-v${VERSION}.dmg"
 
 cleanup() {
   rm -rf "$STAGE_DIR"
@@ -67,7 +68,23 @@ echo "Archiving to $ZIP_PATH..."
 rm -f "$ZIP_PATH"
 ditto -c -k --keepParent "$STAGING_APP" "$ZIP_PATH"
 
-SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+echo "Creating DMG at $DMG_PATH..."
+DMG_STAGE="$STAGE_DIR/dmg-root"
+mkdir -p "$DMG_STAGE"
+cp -R "$STAGING_APP" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+rm -f "$DMG_PATH"
+hdiutil create \
+  -volname "$APP_NAME" \
+  -srcfolder "$DMG_STAGE" \
+  -ov \
+  -format UDZO \
+  "$DMG_PATH" >/dev/null
+
+ZIP_SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+DMG_SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
 echo
-echo "Release artifact: $ZIP_PATH"
-echo "SHA-256:          $SHA256"
+echo "ZIP artifact: $ZIP_PATH"
+echo "ZIP SHA-256:  $ZIP_SHA256"
+echo "DMG artifact: $DMG_PATH"
+echo "DMG SHA-256:  $DMG_SHA256"
