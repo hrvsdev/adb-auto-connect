@@ -204,7 +204,7 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
     private static let maxTotalBytes = 2 * 1024 * 1024
 
     private let handle: FileHandle
-    private let source: DispatchSourceRead
+    private var source: DispatchSourceRead?
     private let lock = NSLock()
     private var buffer = Data()
     private let done = DispatchSemaphore(value: 0)
@@ -213,8 +213,10 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
         self.handle = handle
         let fd = handle.fileDescriptor
         let flags = fcntl(fd, F_GETFL)
-        if flags >= 0 {
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+            try? handle.close()
+            done.signal()
+            return
         }
 
         let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
@@ -234,6 +236,7 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
     }
 
     private func drainAvailable(maxBytes: Int) {
+        guard let source else { return }
         let fd = handle.fileDescriptor
         guard fd >= 0 else {
             source.cancel()
@@ -263,10 +266,7 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
                 return
             } else {
                 let err = errno
-                if err == EINTR {
-                    continue
-                }
-                if err == EAGAIN || err == EWOULDBLOCK {
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK {
                     return
                 }
                 source.cancel()
@@ -277,7 +277,7 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
 
     func finish(deadline: DispatchTime) -> Data {
         if done.wait(timeout: deadline) == .timedOut {
-            source.cancel()
+            source?.cancel()
             _ = done.wait(timeout: .now() + .milliseconds(100))
         }
         lock.lock()
@@ -833,8 +833,11 @@ final class ADBManager: ObservableObject {
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
-            Task { @MainActor [weak self] in
-                self?.processServerStderrData(data)
+            // DispatchQueue.main is strictly FIFO, preserving exact chunk order for line framing.
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.processServerStderrData(data)
+                }
             }
         }
 
