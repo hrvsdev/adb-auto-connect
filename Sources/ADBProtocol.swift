@@ -197,12 +197,13 @@ private final class CancellableProcessBox: @unchecked Sendable {
 
 /// Drains a Pipe's read FileHandle asynchronously using non-blocking I/O + DispatchSourceRead,
 /// allowing bounded-deadline cancellation even if a grandchild process keeps the write end open.
+/// The DispatchSource's cancelHandler has sole ownership of closing the FileHandle so `finish`
+/// can never close an FD while `drainAvailable()` is still running.
 private final class NonBlockingPipeReader: @unchecked Sendable {
     private let handle: FileHandle
     private let source: DispatchSourceRead
     private let lock = NSLock()
     private var buffer = Data()
-    private var closed = false
     private let done = DispatchSemaphore(value: 0)
 
     init(handle: FileHandle, queue: DispatchQueue) {
@@ -219,9 +220,11 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
         src.setEventHandler { [weak self] in
             self?.drainAvailable()
         }
-        src.setCancelHandler { [weak self] in
-            guard let self else { return }
+        // Strongly capture `self` until cancellation completes so `handle` stays alive
+        // and is closed exclusively after GCD guarantees no more eventHandlers will run.
+        src.setCancelHandler {
             self.drainAvailable()
+            try? self.handle.close()
             self.done.signal()
         }
         src.resume()
@@ -260,14 +263,10 @@ private final class NonBlockingPipeReader: @unchecked Sendable {
     func finish(deadline: DispatchTime) -> Data {
         if done.wait(timeout: deadline) == .timedOut {
             source.cancel()
-            _ = done.wait(timeout: .now() + .milliseconds(250))
+            _ = done.wait(timeout: .now() + .milliseconds(100))
         }
         lock.lock()
         let result = buffer
-        if !closed {
-            closed = true
-            try? handle.close()
-        }
         lock.unlock()
         return result
     }
@@ -297,11 +296,13 @@ final class ADBManager: ObservableObject {
     private var rejectedWirelessSerials: Set<String> = []
     private var unattributedCertRejection: Bool = false
     private var awaitingRejectionSerial: Bool = false
+    private var stderrLineBuffer: String = ""
 
     // Direct ip:port addresses connected as reconnect fallbacks, reconciled against
     // subsequent mDNS snapshots so delayed mDNS auto-connect never leaves duplicates.
     private var pendingFallbackAddresses: Set<String> = []
     private var reconcilingDuplicates = false
+    private var needsReconcileAgain = false
 
     // Cached per-connection metadata keyed by "<serial>#<transportId>"
     private var cachedNames: [String: String] = [:]
@@ -363,6 +364,7 @@ final class ADBManager: ObservableObject {
         clearAllCertRejections()
         daemonState = .starting
         pendingFallbackAddresses.removeAll()
+        needsReconcileAgain = false
         cachedNames.removeAll()
         cachedEndpoints.removeAll()
         inFlightMetadataKeys.removeAll()
@@ -383,6 +385,7 @@ final class ADBManager: ObservableObject {
     func reconnectDevices() {
         guard !isReconnecting else { return }
         isReconnecting = true
+        let existingFallbacks = pendingFallbackAddresses
 
         Task.detached { [weak self, adbPath] in
             defer {
@@ -402,7 +405,19 @@ final class ADBManager: ObservableObject {
             }
             let services = allServices.filter { $0.serviceType.contains("_adb-tls-connect._tcp") }
 
-            Self.reconcileDuplicatesSync(adbPath: adbPath, devices: freshDevices, services: services)
+            if !existingFallbacks.isEmpty {
+                let removed = Self.reconcileDuplicatesSync(
+                    adbPath: adbPath,
+                    devices: freshDevices,
+                    services: services,
+                    allowedAddresses: existingFallbacks
+                )
+                if !removed.isEmpty {
+                    await MainActor.run { [weak self] in
+                        self?.pendingFallbackAddresses.subtract(removed)
+                    }
+                }
+            }
 
             let readyMDNSInstances = Set(freshDevices.filter(\.isReady).compactMap(\.mdnsInstanceName))
             let readySerials = Set(freshDevices.filter(\.isReady).map(\.serial))
@@ -411,7 +426,7 @@ final class ADBManager: ObservableObject {
             for svc in services {
                 if !readyMDNSInstances.contains(svc.instance) && !readySerials.contains(svc.address) {
                     let res = Self.runADBCommand(adbPath: adbPath, args: ["connect", svc.address], timeout: 10)
-                    if res.exitCode == 0 {
+                    if !res.timedOut && !res.cancelled && res.exitCode == 0 {
                         connectedFallbacks.append(svc.address)
                     }
                 }
@@ -427,7 +442,12 @@ final class ADBManager: ObservableObject {
                 if let postDevices = Self.fetchDevicesSync(adbPath: adbPath),
                    case .success(let postServices) = Self.fetchMDNSServicesSync(adbPath: adbPath) {
                     let tlsServices = postServices.filter { $0.serviceType.contains("_adb-tls-connect._tcp") }
-                    let removed = Self.reconcileDuplicatesSync(adbPath: adbPath, devices: postDevices, services: tlsServices)
+                    let removed = Self.reconcileDuplicatesSync(
+                        adbPath: adbPath,
+                        devices: postDevices,
+                        services: tlsServices,
+                        allowedAddresses: Set(fallbacks)
+                    )
                     if !removed.isEmpty {
                         await MainActor.run { [weak self] in
                             self?.pendingFallbackAddresses.subtract(removed)
@@ -442,14 +462,18 @@ final class ADBManager: ObservableObject {
     private nonisolated static func reconcileDuplicatesSync(
         adbPath: String,
         devices: [ADBDevice],
-        services: [MDNSService]
+        services: [MDNSService],
+        allowedAddresses: Set<String>
     ) -> Set<String> {
         let readyMDNSInstances = Set(devices.filter(\.isReady).compactMap(\.mdnsInstanceName))
         let readySerials = Set(devices.filter(\.isReady).map(\.serial))
         var removed: Set<String> = []
         for svc in services where readyMDNSInstances.contains(svc.instance) {
-            if readySerials.contains(svc.address) {
-                _ = runADBCommand(adbPath: adbPath, args: ["disconnect", svc.address], timeout: 5)
+            guard allowedAddresses.contains(svc.address), readySerials.contains(svc.address) else {
+                continue
+            }
+            let res = runADBCommand(adbPath: adbPath, args: ["disconnect", svc.address], timeout: 5)
+            if !res.timedOut && !res.cancelled && res.exitCode == 0 {
                 removed.insert(svc.address)
             }
         }
@@ -500,7 +524,10 @@ final class ADBManager: ObservableObject {
 
         let ok = result.exitCode == 0 && combined.localizedCaseInsensitiveContains("successfully paired")
         if ok {
-            clearAllCertRejections()
+            // Only clear unattributed rejection; per-phone rejections clear individually once
+            // each affected phone completes a ready wireless connection.
+            unattributedCertRejection = false
+            updateCertWarningFlag()
         }
         return (ok, combined.isEmpty ? (ok ? "Successfully paired." : "Pairing failed.") : combined)
     }
@@ -528,12 +555,18 @@ final class ADBManager: ObservableObject {
         rejectedWirelessSerials.removeAll()
         unattributedCertRejection = false
         awaitingRejectionSerial = false
+        stderrLineBuffer = ""
         updateCertWarningFlag()
     }
 
     private func processServerStderrChunk(_ text: String) {
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            let line = String(rawLine)
+        stderrLineBuffer.append(text)
+        // Carry incomplete trailing lines across reads so markers split across chunks are never lost.
+        while let newlineIdx = stderrLineBuffer.firstIndex(of: "\n") {
+            let line = String(stderrLineBuffer[..<newlineIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            stderrLineBuffer.removeSubrange(...newlineIdx)
+            guard !line.isEmpty else { continue }
+
             if line.contains("SSLV3_ALERT_CERTIFICATE_UNKNOWN") {
                 awaitingRejectionSerial = true
                 unattributedCertRejection = true
@@ -544,6 +577,10 @@ final class ADBManager: ObservableObject {
                 awaitingRejectionSerial = false
                 updateCertWarningFlag()
             }
+        }
+        // Prevent unbounded buffer growth if adb emits a huge line without newlines.
+        if stderrLineBuffer.count > 8192 {
+            stderrLineBuffer.removeAll(keepingCapacity: false)
         }
     }
 
@@ -600,27 +637,13 @@ final class ADBManager: ObservableObject {
         pendingFallbackAddresses = pendingFallbackAddresses.intersection(currentSerials)
 
         // If any fallback direct ip:port transport coexists with a ready mDNS transport,
-        // reconcile asynchronously so delayed mDNS auto-connect never leaves duplicate rows.
+        // reconcile asynchronously; coalesce updates arriving mid-check so none are missed.
         if !pendingFallbackAddresses.isEmpty &&
-           enriched.contains(where: { $0.isReady && $0.mdnsInstanceName != nil }) &&
-           !reconcilingDuplicates {
-            reconcilingDuplicates = true
-            let snapshotCopy = enriched
-            let path = adbPath
-            Task.detached(priority: .utility) { [weak self] in
-                defer {
-                    Task { @MainActor [weak self] in
-                        self?.reconcilingDuplicates = false
-                    }
-                }
-                guard case .success(let services) = Self.fetchMDNSServicesSync(adbPath: path) else { return }
-                let tlsServices = services.filter { $0.serviceType.contains("_adb-tls-connect._tcp") }
-                let removed = Self.reconcileDuplicatesSync(adbPath: path, devices: snapshotCopy, services: tlsServices)
-                if !removed.isEmpty {
-                    await MainActor.run { [weak self] in
-                        self?.pendingFallbackAddresses.subtract(removed)
-                    }
-                }
+           enriched.contains(where: { $0.isReady && $0.mdnsInstanceName != nil }) {
+            if reconcilingDuplicates {
+                needsReconcileAgain = true
+            } else {
+                triggerPendingDuplicateReconciliation()
             }
         }
 
@@ -631,6 +654,43 @@ final class ADBManager: ObservableObject {
             if (needsName || needsEndpoint) && !inFlightMetadataKeys.contains(key) {
                 inFlightMetadataKeys.insert(key)
                 resolveMetadata(for: dev, cacheKey: key)
+            }
+        }
+    }
+
+    private func triggerPendingDuplicateReconciliation() {
+        guard !pendingFallbackAddresses.isEmpty,
+              devices.contains(where: { $0.isReady && $0.mdnsInstanceName != nil }) else {
+            return
+        }
+        reconcilingDuplicates = true
+        needsReconcileAgain = false
+        let snapshotCopy = devices
+        let allowed = pendingFallbackAddresses
+        let path = adbPath
+
+        Task.detached(priority: .utility) { [weak self] in
+            var removed: Set<String> = []
+            if case .success(let services) = Self.fetchMDNSServicesSync(adbPath: path) {
+                let tlsServices = services.filter { $0.serviceType.contains("_adb-tls-connect._tcp") }
+                removed = Self.reconcileDuplicatesSync(
+                    adbPath: path,
+                    devices: snapshotCopy,
+                    services: tlsServices,
+                    allowedAddresses: allowed
+                )
+            }
+            let confirmedRemoved = removed
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if !confirmedRemoved.isEmpty {
+                    self.pendingFallbackAddresses.subtract(confirmedRemoved)
+                }
+                self.reconcilingDuplicates = false
+                if self.needsReconcileAgain {
+                    self.needsReconcileAgain = false
+                    self.triggerPendingDuplicateReconciliation()
+                }
             }
         }
     }

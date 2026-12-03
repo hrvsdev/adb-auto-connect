@@ -48,15 +48,25 @@ codesign --force --deep --sign - --identifier "com.harshvyas.adb-auto-connect" "
 codesign --verify --deep --strict "$STAGING_APP"
 
 echo "Installing atomically to $APP_BUNDLE..."
-if [[ -e "$APP_BUNDLE" ]]; then
-  swift - "$APP_BUNDLE" "$STAGING_APP" <<'SWIFT'
+swift - "$APP_BUNDLE" "$STAGING_APP" <<'SWIFT'
 import Foundation
-let dest = URL(fileURLWithPath: CommandLine.arguments[1])
-let src = URL(fileURLWithPath: CommandLine.arguments[2])
-_ = try FileManager.default.replaceItemAt(dest, withItemAt: src)
+import Darwin
+
+let destPath = CommandLine.arguments[1]
+let srcPath = CommandLine.arguments[2]
+let destURL = URL(fileURLWithPath: destPath)
+let srcURL = URL(fileURLWithPath: srcPath)
+
+// Try atomic POSIX rename first; unlike `mv`, rename(2) never nests src inside an existing
+// destination directory and fails with EEXIST/ENOTEMPTY if another installer won the race.
+if Darwin.rename(srcPath, destPath) != 0 {
+    let err = errno
+    if err == EEXIST || err == ENOTEMPTY || err == EISDIR {
+        _ = try FileManager.default.replaceItemAt(destURL, withItemAt: srcURL)
+    } else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+    }
+}
 SWIFT
-else
-  mv "$STAGING_APP" "$APP_BUNDLE"
-fi
 
 echo "Installed: $APP_BUNDLE"
